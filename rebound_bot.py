@@ -375,6 +375,38 @@ class Engine:
         self.subscribe([mint], True)
         self.prune(now)
 
+    def handoff(self, p: dict[str, Any], now: float | None = None) -> tuple[bool, str]:
+        """Coin rejected by Main-Bot → start watching it (own Anti-Farm/rebound checks still apply)."""
+        now = now or time.time()
+        mint = str(p.get("mint") or "").strip()
+        if not mint:
+            return False, "mint fehlt"
+        reason = str(p.get("reason") or "")
+        rl = reason.lower()
+        if any(h in rl for h in ("farm", "wash", "honeypot", "rug", "scam", "freeze", "fake")):
+            return False, "anti-farm"
+        try:
+            mc = float(p.get("mc") or 0)
+        except (TypeError, ValueError):
+            mc = 0.0
+        with self.lock:
+            if mint in self.coins:
+                return False, "already_tracked"
+            dumped = any(h in rl for h in ("dev", "dump", "drop", "drawdown", "sold", "verkauf", "crash", "fall"))
+            coin = {"mint": mint, "symbol": str(p.get("symbol") or "?"), "name": str(p.get("name") or ""), "dev": str(p.get("dev") or ""),
+                    "created_ts": now, "dev_initial_tokens": 0.0, "dev_sold_tokens": 0.0, "dev_sold_sol": 0.0,
+                    "dev_sold_pct": 0.0, "peak_mc": mc, "bottom_mc": None, "last_mc": mc, "dump_ts": None, "dump_peak": 0.0,
+                    "state": "tracking", "trades": deque(maxlen=400), "last_trade_ts": now, "source": "main_reject",
+                    "handoff_reason": reason}
+            if dumped and mc > 0:
+                coin.update(state="dumped", dump_ts=now, dump_peak=max(mc, float(p.get("peak_mc") or 0)), bottom_mc=mc, bottom_ts=now)
+            self.coins[mint] = coin
+            self.counters["seen"] += 1
+            self.counters["handoffs"] = self.counters.get("handoffs", 0) + 1
+        self.subscribe([mint], True)
+        self.emit("handoff", coin, "von Main abgelehnt: " + reason[:80], now)
+        return True, "queued"
+
     def on_trade(self, m: dict[str, Any], now: float | None = None) -> None:
         now = now or time.time()
         mint = m.get("mint")
@@ -730,6 +762,13 @@ def make_handler(engine: Engine) -> type[BaseHTTPRequestHandler]:
                         body = {}
                 if not isinstance(body, dict):
                     body = {}
+                if path == "/api/handoff":
+                    sec = os.environ.get("BRIDGE_SECRET", "").strip()
+                    sup = (self.headers.get("X-Bridge-Secret") or "").strip()
+                    if sec and not (sup and hmac.compare_digest(sup, sec)):
+                        return self._send(401, {"ok": False, "error": "bad_bridge_secret"})
+                    ok, msg = engine.handoff(body)
+                    return self._send(200, {"ok": ok, "status": msg})
                 if not self._auth():
                     return self._send(401, {"error": "unauthorized"})
                 if path == "/api/reset-pnl":
