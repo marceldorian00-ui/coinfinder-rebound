@@ -74,6 +74,7 @@ class Config:
         self.sol_fallback = env_f("SOL_USD_FALLBACK", 180.0)
         self.rpc = env_s("SOLANA_RPC_URL")
         self.main_url = env_s("MAIN_BOT_URL").rstrip("/")
+        self.approved_url = env_s("APPROVED_BOT_URL").rstrip("/")
         self.bridge_secret = env_s("BRIDGE_SECRET")
         self.tg_token = env_s("TELEGRAM_BOT_TOKEN")
         self.tg_chat = env_s("TELEGRAM_CHAT_ID")
@@ -465,6 +466,52 @@ class Engine:
             coin["state"], coin["reject_reason"] = "rejected", reason
             self.counters["rejected"] += 1
             self.emit("rejected", coin, reason, now, reason=reason)
+            return
+        if cfg.approved_url:
+            coin["state"] = "bought"
+            self.counters["rebounds_bought"] += 1
+            hdrs = {"Content-Type": "application/json"}
+            if cfg.bridge_secret:
+                hdrs["X-Bridge-Secret"] = cfg.bridge_secret
+            cand = {
+                "mint": coin["mint"],
+                "symbol": coin["symbol"],
+                "name": coin.get("name") or coin["symbol"],
+                "source": "rebound",
+                "mc": float(mc),
+                "liq_usd": float(coin.get("liq_usd") or 0.0),
+                "price_usd": float(mc) / 1_000_000_000.0 if mc else 0.0,
+                "reason": "CTO Rebound +%.0f%% (%d Kaeufer, Avg %s)" % (bounce, len(buyers), usd(avg)),
+                "confidence": 0.78,
+                "meta": {"bounce_pct": round(bounce, 1), "buyers": len(buyers), "avg_usd": round(avg, 2)},
+            }
+            def _send_reb(c=cand, h=hdrs, sym=coin["symbol"], mnt=coin["mint"], mcv=float(mc), ts=now):
+                try:
+                    requests.post(cfg.approved_url + "/api/approve", json=c, headers=h, timeout=6)
+                except Exception as exc:
+                    log.warning("approved_bot handoff failed: %s", exc)
+                if cfg.main_url:
+                    try:
+                        requests.post(
+                            cfg.main_url + "/api/pipeline-event",
+                            json={
+                                "service": "rebound",
+                                "stage": "scanner_handoff",
+                                "from": "rebound",
+                                "to": "approved",
+                                "mint": mnt,
+                                "symbol": sym,
+                                "mc": mcv,
+                                "msg": "Rebound-Bot schickt $" + str(sym) + " an Approved-Bot",
+                                "ts": ts,
+                            },
+                            headers=h,
+                            timeout=4,
+                        )
+                    except Exception:
+                        pass
+            threading.Thread(target=_send_reb, daemon=True).start()
+            self.emit("rebound_buy", coin, "-> Approved-Bot @ %s (+%.0f%% vom Boden %s)" % (usd(mc), bounce, usd(coin["bottom_mc"])), now)
             return
         block = self.trader.can_buy(coin["mint"], now)
         if block:
