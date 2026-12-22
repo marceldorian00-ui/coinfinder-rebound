@@ -67,7 +67,7 @@ class Config:
         self.amount = env_f("TRADE_AMOUNT_SOL", 1.0)
         self.start_sol = env_f("PAPER_START_SOL", 10.0)
         self.daily_loss = env_f("DAILY_LOSS_LIMIT_SOL", 0.5)
-        self.sl_pct = env_f("STOP_LOSS_PCT", 40)
+        self.sl_pct = env_f("STOP_LOSS_PCT", 25)
         self.trail_act = env_f("TRAILING_ACTIVATE_PCT", 25)
         self.trail_drop = env_f("TRAILING_DROP_PCT", 15)
         self.focus = int(env_f("FOCUS_MODE", 1))
