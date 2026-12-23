@@ -22,6 +22,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import requests
+from requests.adapters import HTTPAdapter
 
 try:
     import websocket  # websocket-client
@@ -155,6 +156,14 @@ class Chain:
         self.sol_usd = cfg.sol_fallback
         self.sol_src = "fallback"
         self.rpc_backoff_until = 0.0
+        self.http = requests.Session()
+        _adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+        self.http.mount("https://", _adapter)
+        self.http.mount("http://", _adapter)
+        self.http.headers.setdefault("User-Agent", "coinfinder-rebound/2.0")
+        self._rpc_sem = threading.Semaphore(4)
+        self._rpc_cache: dict[str, tuple[float, tuple[float, float] | None]] = {}
+        self._rpc_lock = threading.Lock()
 
     def refresh_sol(self) -> None:
         wsol = "So11111111111111111111111111111111111111112"
@@ -165,7 +174,7 @@ class Chain:
         ]
         for name, url, fn in srcs:
             try:
-                v = fn(requests.get(url, timeout=6).json())
+                v = fn(self.http.get(url, timeout=6).json())
                 if 10 < v < 5000:
                     self.sol_usd, self.sol_src = v, name
                     return
@@ -176,7 +185,8 @@ class Chain:
         if not self.cfg.rpc or time.time() < self.rpc_backoff_until:
             return None
         try:
-            r = requests.post(self.cfg.rpc, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=6)
+            with self._rpc_sem:
+                r = self.http.post(self.cfg.rpc, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=6)
             if r.status_code == 429:
                 self.rpc_backoff_until = time.time() + 20
                 return None
@@ -195,6 +205,11 @@ class Chain:
 
     def holders(self, mint: str) -> tuple[float, float] | None:
         """Returns (top10_pct, biggest_pct) of total supply, excluding the pump.fun bonding curve."""
+        now = time.time()
+        with self._rpc_lock:
+            hit = self._rpc_cache.get(mint)
+            if hit and (now - hit[0]) < 600.0:
+                return hit[1]
         res = self._rpc("getTokenLargestAccounts", [mint])
         sup = self._rpc("getTokenSupply", [mint])
         try:
@@ -207,7 +222,12 @@ class Chain:
         if amts[0] / supply >= 0.20:  # bonding curve / pool account
             amts = amts[1:]
         top = amts[:10]
-        return (sum(top) / supply * 100.0, (top[0] / supply * 100.0) if top else 0.0)
+        out = (sum(top) / supply * 100.0, (top[0] / supply * 100.0) if top else 0.0)
+        with self._rpc_lock:
+            if len(self._rpc_cache) > 5000:
+                self._rpc_cache = {k: v for k, v in self._rpc_cache.items() if (now - v[0]) < 600.0}
+            self._rpc_cache[mint] = (now, out)
+        return out
 
 
 # ----------------------------------------------------------------- paper trader
@@ -345,7 +365,7 @@ class Engine:
     def stats(self) -> dict[str, Any]:
         with self.lock:
             tracked = len(self.coins)
-        return {**self.trader.stats(), "tracked": tracked, "dumps_seen": self.counters["dumps_seen"],
+        return {**self.trader.stats(), "tracked": tracked, "seen": self.counters["seen"], "coins_scanned": self.counters["seen"], "dumps_seen": self.counters["dumps_seen"],
                 "rebounds_bought": self.counters["rebounds_bought"], "rejected": self.counters["rejected"],
                 "mode": self.cfg.mode, "sol_usd": round(self.chain.sol_usd, 2)}
 
@@ -519,12 +539,12 @@ class Engine:
             }
             def _send_reb(c=cand, h=hdrs, sym=coin["symbol"], mnt=coin["mint"], mcv=float(mc), ts=now):
                 try:
-                    requests.post(cfg.approved_url + "/api/approve", json=c, headers=h, timeout=6)
+                    self.chain.http.post(cfg.approved_url + "/api/approve", json=c, headers=h, timeout=6)
                 except Exception as exc:
                     log.warning("approved_bot handoff failed: %s", exc)
                 if cfg.main_url:
                     try:
-                        requests.post(
+                        self.chain.http.post(
                             cfg.main_url + "/api/pipeline-event",
                             json={
                                 "service": "rebound",
